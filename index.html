@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="te">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Caption SRT Maker</title>
+<style>
+:root{--bg:#eef1f6;--card:#fff;--ink:#17213a;--line:#c5cde0;--go:#2544c9;--sub:#ffd84a;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--bg:#101629;--card:#1a2340;--ink:#eef1ff;--line:#36426b;--go:#5a76ee;color-scheme:dark}}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 system-ui,"Noto Sans Telugu",sans-serif}
+main{max-width:640px;margin:auto;padding:24px 16px}
+h1{display:inline-block;background:var(--sub);color:#17213a;padding:2px 12px;font-size:1.6rem}
+label{display:block;font-weight:600;margin-top:16px}
+input,select,textarea,button{box-sizing:border-box;width:100%;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:10px}
+textarea{height:320px}
+button{margin-top:16px;background:var(--go);color:#fff;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+progress{width:100%}
+</style>
+</head>
+<body>
+<main>
+<h1>Video ki captions SRT</h1>
+<p>Free. Mee video mee device lone process avuthundi, ekkadiki upload avvadu.</p>
+<label for="file">Video leda audio file</label><input type="file" id="file" accept="video/*,audio/*">
+<label for="src">Video lo matlade language</label><select id="src"></select>
+<label for="dst">Captions ey language lo kavali</label><select id="dst"></select>
+<label for="q">Quality</label>
+<select id="q"><option value="best">Best (manchi GPU unna PC, pedda download)</option><option value="lite">Lite (phone / normal PC, accuracy takkuva)</option></select>
+<button id="go">Captions create cheyi</button>
+<p id="status" role="status"></p>
+<progress id="bar" max="100" value="0" hidden></progress>
+<div id="result" hidden>
+<label for="out">SRT (download mundu edit cheyochu)</label><textarea id="out" spellcheck="false"></textarea>
+<button id="dl">SRT download cheyi</button>
+</div>
+</main>
+
+<script type="text/js-worker" id="worker">
+import {pipeline, Tensor} from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.2';
+let asr, asrKey, tr;
+const progress = p => { if (p.status === 'progress') postMessage({status:'Model download: ' + p.file, pct:p.progress}); };
+
+async function loadASR(q) {
+  if (asrKey === q) return;
+  let gpu = null;
+  try { gpu = await navigator.gpu?.requestAdapter(); } catch {}
+  if (q === 'best' && !gpu?.features.has('shader-f16'))
+    throw new Error('Ee device lo Best quality support ledu. Lite select cheyandi.');
+  asr = q === 'best'
+    ? await pipeline('automatic-speech-recognition', 'onnx-community/whisper-large-v3-turbo',
+        {device:'webgpu', dtype:{encoder_model:'fp16', decoder_model_merged:'q4'}, progress_callback:progress})
+    : await pipeline('automatic-speech-recognition', 'Xenova/whisper-small',
+        {device:'wasm', dtype:'q8', progress_callback:progress});
+  asrKey = q;
+}
+
+async function detect(audio) {
+  try {
+    const {input_features} = await asr.processor(audio.slice(0, 480000));
+    const map = asr.model.generation_config.lang_to_id;
+    const sot = BigInt(asr.model.config.decoder_start_token_id);
+    const {logits} = await asr.model({input_features, decoder_input_ids:new Tensor('int64', [sot], [1,1])});
+    let best, top = -Infinity;
+    for (const [tok, id] of Object.entries(map)) {
+      const v = Number(logits.data[id]);
+      if (v > top) { top = v; best = tok.slice(2, -2); }
+    }
+    if (best) return best;
+  } catch (e) { console.error(e); }
+  throw new Error('Language auto-detect avvaledu. "Video lo matlade language" lo select cheyandi.');
+}
+
+onmessage = async ({data:{audio, src, dst, q, nllb}}) => {
+  try {
+    await loadASR(q);
+    if (src === 'auto') src = await detect(audio);
+    postMessage({status:'Captions thayaravuthunnayi (language: ' + src + '). Koncham time paduthundi...'});
+    const r = await asr(audio, {language:src, task:'transcribe', return_timestamps:true, chunk_length_s:30, stride_length_s:5});
+    const end = audio.length / 16000;
+    const segs = r.chunks
+      .map(c => ({a:c.timestamp[0], b:c.timestamp[1] ?? end, t:c.text.trim()}))
+      .filter(s => s.t);
+    if (!segs.length) throw new Error('Video lo matalu dorakaledu.');
+    const target = dst === 'tenglish' ? 'te' : dst;
+    if (target !== 'same' && target !== src) {
+      if (!nllb[src]) throw new Error('Ee video language (' + src + ') nundi translation support ledu. "Video lo unna language" select cheyandi.');
+      tr ||= await pipeline('translation', 'Xenova/nllb-200-distilled-600M', {dtype:'q8', progress_callback:progress});
+      for (let i = 0; i < segs.length; i++) {
+        postMessage({status:'Translate: ' + (i+1) + ' / ' + segs.length, pct:100*(i+1)/segs.length});
+        const [o] = await tr(segs[i].t, {src_lang:nllb[src], tgt_lang:nllb[target]});
+        segs[i].t = o.translation_text;
+      }
+    }
+    postMessage({segs});
+  } catch (e) { postMessage({error:e.message || String(e)}); }
+};
+</script>
+
+<script>
+const $ = id => document.getElementById(id);
+const LANGS = [['te','Telugu','tel_Telu'],['en','English','eng_Latn'],['hi','Hindi','hin_Deva'],['ta','Tamil','tam_Taml'],['kn','Kannada','kan_Knda'],['ml','Malayalam','mal_Mlym'],['mr','Marathi','mar_Deva'],['bn','Bengali','ben_Beng'],['ur','Urdu','urd_Arab'],['es','Spanish','spa_Latn'],['fr','French','fra_Latn'],['de','German','deu_Latn'],['ar','Arabic','arb_Arab'],['ja','Japanese','jpn_Jpan'],['zh','Chinese','zho_Hans']];
+const NLLB = Object.fromEntries(LANGS.map(l => [l[0], l[2]]));
+const add = (sel, v, t) => $(sel).add(new Option(t, v));
+add('src','te','Telugu'); add('src','auto','Auto detect');
+add('dst','te','Telugu (తెలుగు లిపి)'); add('dst','tenglish','Tenglish (English letters lo Telugu)'); add('dst','same','Video lo unna language');
+for (const [c,n] of LANGS) if (c !== 'te') { add('src',c,n); add('dst',c,n); }
+
+// Telugu script -> Tenglish
+const V = {'అ':'a','ఆ':'aa','ఇ':'i','ఈ':'ee','ఉ':'u','ఊ':'oo','ఋ':'ru','ఎ':'e','ఏ':'e','ఐ':'ai','ఒ':'o','ఓ':'o','ఔ':'au'};
+const M = {'ా':'aa','ి':'i','ీ':'ee','ు':'u','ూ':'oo','ృ':'ru','ె':'e','ే':'e','ై':'ai','ొ':'o','ో':'o','ౌ':'au','్':''};
+const C = {'క':'k','ఖ':'kh','గ':'g','ఘ':'gh','ఙ':'n','చ':'ch','ఛ':'chh','జ':'j','ఝ':'jh','ఞ':'n','ట':'t','ఠ':'th','డ':'d','ఢ':'dh','ణ':'n','త':'th','థ':'th','ద':'d','ధ':'dh','న':'n','ప':'p','ఫ':'ph','బ':'b','భ':'bh','మ':'m','య':'y','ర':'r','ఱ':'r','ల':'l','ళ':'l','వ':'v','శ':'sh','ష':'sh','స':'s','హ':'h'};
+function tenglish(s) {
+  let out = '';
+  const ch = [...s.replace(/[\u200c\u200d]/g,'')];
+  for (let i = 0; i < ch.length; i++) {
+    const c = ch[i], n = ch[i+1];
+    if (C[c]) {
+      out += C[c];
+      if (n in M) { out += M[n]; i++; } else out += 'a';
+    } else if (c === 'ం') out += (!n || /[\s.,!?పఫబభమ]/.test(n)) ? 'm' : 'n';
+    else if (c === 'ః') out += 'h';
+    else out += V[c] ?? c;
+  }
+  // word chivara "aa" ni "a" ga
+  return out.replace(/aa(?=$|[\s.,!?])/g, 'a');
+}
+
+const time = s => {
+  const ms = Math.round(s * 1000), p = (n, l = 2) => String(n).padStart(l, '0');
+  return `${p(Math.floor(ms/3600000))}:${p(Math.floor(ms/60000)%60)}:${p(Math.floor(ms/1000)%60)},${p(ms%1000,3)}`;
+};
+
+let worker, name = 'captions';
+function finish(msg) { $('status').textContent = msg; $('bar').hidden = true; $('go').disabled = false; }
+function makeWorker() {
+  const url = URL.createObjectURL(new Blob([$('worker').textContent], {type:'text/javascript'}));
+  const w = new Worker(url, {type:'module'});
+  w.onmessage = ({data}) => {
+    if (data.error) return finish('Error: ' + data.error);
+    if (data.segs) {
+      const tg = $('dst').value === 'tenglish';
+      $('out').value = data.segs.map((s,i) => `${i+1}\n${time(s.a)} --> ${time(s.b)}\n${tg ? tenglish(s.t) : s.t}\n`).join('\n');
+      $('result').hidden = false;
+      return finish('Ayipoyindi. Okasari check chesi download cheyandi.');
+    }
+    $('status').textContent = data.status;
+    $('bar').hidden = data.pct === undefined;
+    $('bar').value = data.pct || 0;
+  };
+  w.onerror = () => { worker = null; finish('Model code load avvaledu. Internet check chesi page reload cheyandi.'); };
+  return w;
+}
+
+$('go').onclick = async () => {
+  const f = $('file').files[0];
+  if (!f) return finish('Mundu video file select cheyandi.');
+  $('go').disabled = true; $('result').hidden = true;
+  $('status').textContent = 'Audio theesthunnam...';
+  name = f.name.replace(/\.[^.]+$/, '');
+  let audio;
+  try {
+    const ctx = new AudioContext({sampleRate:16000});
+    const buf = await ctx.decodeAudioData(await f.arrayBuffer());
+    audio = buf.getChannelData(0).slice();
+    for (let c = 1; c < buf.numberOfChannels; c++) buf.getChannelData(c).forEach((v,i) => audio[i] = (audio[i] + v) / 2);
+    ctx.close();
+  } catch {
+    return finish('Ee file nundi audio chadavalekapoyam. MP4 leda MP3 try cheyandi (file chala peddadaithe chinnaga cut cheyandi).');
+  }
+  worker ||= makeWorker();
+  worker.postMessage({audio, src:$('src').value, dst:$('dst').value, q:$('q').value, nllb:NLLB}, [audio.buffer]);
+};
+
+$('dl').onclick = () => {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([$('out').value], {type:'application/x-subrip'}));
+  a.download = name + '.srt';
+  a.click();
+};
+</script>
+</body>
+</html>
